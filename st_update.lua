@@ -30,7 +30,7 @@ update.get = function(url)                  -- blocking fetch; tests replace thi
 end
 
 local function raw(file)
-    return ('https://raw.githubusercontent.com/%s/%s/%s'):format(S.update.repo, S.update.branch or 'main', file)
+    return ('https://raw.githubusercontent.com/%s/%s/%s'):format(S.updater.repo, S.updater.branch or 'main', file)
 end
 
 -- '1.10.2' > '1.9.9'
@@ -45,7 +45,7 @@ function update.newer(a, b)
 end
 
 local function configured()
-    return S.update and type(S.update.repo) == 'string' and S.update.repo:match('^[%w%-_.]+/[%w%-_.]+$') ~= nil
+    return S.updater and type(S.updater.repo) == 'string' and S.updater.repo:match('^[%w%-_.]+/[%w%-_.]+$') ~= nil
 end
 
 -- Returns the newer version string, or nil (and says so unless quiet).
@@ -118,11 +118,11 @@ function update.command(args)
     local sub = (args[1] or ''):lower()
     if sub == 'install' then update.install()
     elseif sub == 'off' or sub == 'on' then
-        S.update.check = (sub == 'on')
+        S.updater.check = (sub == 'on')
         require('st_store').save(S)
         log(('Updates: checking when Steward loads is %s.'):format(sub:upper()))
     elseif sub == 'repo' and args[2] then
-        S.update.repo = args[2]
+        S.updater.repo = args[2]
         require('st_store').save(S)
         log(('Updates: GitHub page set to %s.'):format(args[2]))
         update.check(false)
@@ -131,7 +131,7 @@ end
 
 -- Once, a little after loading (never during login).
 function update.on_load()
-    if not (S.update and S.update.check) or not configured() then return end
+    if not (S.updater and S.updater.check) or not configured() then return end
     coroutine.schedule(function() pcall(update.check, true) end, 30)
 end
 

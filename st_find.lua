@@ -16,6 +16,24 @@ local res = require('resources')
 local rules = require('st_rules')
 local journal = require('st_journal')
 local slips_ok, slips = pcall(require, 'slips')
+-- (2026-11-13, for GearSwap Doctor: an augmented piece's augments are saved too, so its sets are judged with the gear as it really is)
+local ext_ok, extdata = pcall(require, 'extdata')
+local GEAR_BAGS = { inventory = true, wardrobe = true, wardrobe2 = true, wardrobe3 = true, wardrobe4 = true, wardrobe5 = true,
+                    wardrobe6 = true, wardrobe7 = true, wardrobe8 = true }
+
+-- the augments of one item as a list of strings, or nil (not augmented, or it can't be read)
+local function augments_of(it)
+    if not ext_ok or type(extdata) ~= 'table' or type(extdata.decode) ~= 'function' or not it.extdata then return nil end
+    local ok, dec = pcall(extdata.decode, it)
+    if not ok or type(dec) ~= 'table' or type(dec.augments) ~= 'table' then return nil end
+    local out = {}
+    for _, a in ipairs(dec.augments) do
+        if type(a) == 'string' and a ~= '' and a ~= 'none' then out[#out + 1] = a end
+    end
+    -- (2026-11-22: an Odyssey / Unity piece's rank too - the game's text shows only "Path: B", so the Doctor had to guess the rank)
+    if type(dec.rank) == 'number' and dec.path then out[#out + 1] = 'Rank: ' .. dec.rank end
+    return #out > 0 and out or nil
+end
 
 local find = { dirty = true, last_save = -1000, interval = 30 }
 local S, log, sorter
@@ -39,7 +57,11 @@ local function load_char(file)
 end
 
 local function serialize(t)
-    local out = { 'return {', ('  name = %q,'):format(t.name), ('  time = %d,'):format(t.time), '  bags = {' }
+    local out = { 'return {', ('  name = %q,'):format(t.name), ('  time = %d,'):format(t.time) }
+    if type(t.nation) == 'number' then              -- (GearSwap Doctor: "Citizen of Windurst: Refresh+1" counts only for that nation)
+        out[#out + 1] = ('  nation = %d,'):format(t.nation)
+    end
+    out[#out + 1] = '  bags = {'
     for _, b in ipairs(BAG_ORDER) do
         local items = t.bags[b]
         if items then
@@ -64,6 +86,29 @@ local function serialize(t)
     if t.key_items and #t.key_items > 0 then
         out[#out + 1] = ('  key_items = {%s},'):format(table.concat(t.key_items, ','))
     end
+    if t.augs and next(t.augs) then
+        out[#out + 1] = '  augs = {'
+        for _, b in ipairs(BAG_ORDER) do
+            local items = t.augs[b]
+            if items and next(items) then
+                local ids = {}
+                for id in pairs(items) do ids[#ids + 1] = id end
+                table.sort(ids)
+                local parts = {}
+                for _, id in ipairs(ids) do
+                    local copies = {}
+                    for _, list in ipairs(items[id]) do
+                        local q = {}
+                        for _, a in ipairs(list) do q[#q + 1] = ('%q'):format(a) end
+                        copies[#copies + 1] = '{' .. table.concat(q, ',') .. '}'
+                    end
+                    parts[#parts + 1] = ('[%d]={%s}'):format(id, table.concat(copies, ','))
+                end
+                out[#out + 1] = ('    %s = {%s},'):format(b, table.concat(parts, ','))
+            end
+        end
+        out[#out + 1] = '  },'
+    end
     out[#out + 1] = '}'
     return table.concat(out, '\n') .. '\n'
 end
@@ -77,7 +122,7 @@ function find.save(force)
     if not inv or not inv.enabled or inv.max == 0 then return false end   -- bags not loaded yet
     local file = dir() .. p.name .. '.lua'
     local old = load_char(file) or { bags = {} }
-    local t = { name = p.name, time = os.time(), bags = {} }
+    local t = { name = p.name, time = os.time(), bags = {}, augs = {}, nation = p.nation or old.nation }
     local total = 0
     for _, b in ipairs(BAG_ORDER) do
         local bag = st.bags[rules.bag_ids[b]]
@@ -86,10 +131,20 @@ function find.save(force)
             for _, it in pairs(bag.items) do
                 items[it.id] = (items[it.id] or 0) + (it.count or 1)
                 total = total + 1
+                local augs = GEAR_BAGS[b] and augments_of(it)
+                if augs then                 -- (each differently augmented copy once)
+                    t.augs[b] = t.augs[b] or {}
+                    local list = t.augs[b][it.id] or {}
+                    local key, seen = table.concat(augs, '|'), false
+                    for _, x in ipairs(list) do if table.concat(x, '|') == key then seen = true end end
+                    if not seen then list[#list + 1] = augs end
+                    t.augs[b][it.id] = list
+                end
             end
             t.bags[b] = items
         elseif old.bags[b] then
             t.bags[b] = old.bags[b]          -- not readable right now: keep what we knew
+            if type(old.augs) == 'table' then t.augs[b] = old.augs[b] end
         end
     end
     if total == 0 and not force then return false end   -- right after login the bags can read empty

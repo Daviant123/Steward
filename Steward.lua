@@ -1,6 +1,6 @@
 _addon.name = 'Steward'
 _addon.author = 'Daviant'
-_addon.version = '1.1.0'
+_addon.version = '1.2.2'
 _addon.commands = { 'steward', 'stw' }
 
 --[[
@@ -59,7 +59,7 @@ local defaults = {
     lists = { keep = rules.default_keep, drop = '', lot = '', pass = '', ignore = '', sell = '' },
     porter = { exclude = '', include_inventory = false, buy_options = '' },
     prices = { server = 'carbuncle', every = 5, min_ah = 2000, max_age_days = 3 },   -- //stw prices (ffxiah.com)
-    update = { repo = 'Daviant123/Steward', branch = 'main', check = true },   -- //stw update (GitHub page owner/name)
+    updater = { repo = 'Daviant123/Steward', branch = 'main', check = true },   -- //stw update (GitHub page owner/name; see take_old_update_section)
     znm = { solo = false, cheap = false },   -- Zeni planner: team mode (all characters), fastest path
     gui = { x = 320, y = 180, visible = true, px = 120, py = 90 },
     journal = true,     -- activity log in data/logs (turn off with //stw log off)
@@ -67,7 +67,36 @@ local defaults = {
     transit = '',
 }
 
+-- The update settings are called "updater", not "update": Windower's config library calls its own table method
+-- :update on a copy of the settings when it first writes settings.xml (libs/config.lua, config.save), and a setting
+-- named "update" hid that method - a brand-new install crashed at once with "libs/config.lua:344: attempt to call
+-- method 'update' (a table value)" (his friend trying Vanguard, 2026-10-18). Older settings files still carry an <update>
+-- section: it's taken out of the file before loading (so it can never hide the method again) and its on / off and
+-- page are kept.
+local function take_old_update_section()
+    local path = (windower.addon_path or '') .. 'data/settings.xml'
+    local f = io.open(path, 'r')
+    if not f then return nil end
+    local text = f:read('*a')
+    f:close()
+    if not text:find('<update>', 1, true) then return nil end
+    local old = {}
+    for block in text:gmatch('<update>(.-)</update>') do
+        local repo, check = block:match('<repo>([^<]*)</repo>'), block:match('<check>([^<]*)</check>')
+        if repo and repo ~= '' then old.repo = repo end
+        if check == 'false' then old.check = false end
+    end
+    text = text:gsub('%s*<update>.-</update>', '')
+    local w = io.open(path, 'w')
+    if w then w:write(text) w:close() end
+    return old
+end
+local old_update = take_old_update_section()
 local settings = config.load(defaults)
+if old_update then
+    if old_update.repo then settings.updater.repo = old_update.repo end
+    if old_update.check == false then settings.updater.check = false end
+end
 
 local function log(msg) windower.add_to_chat(207, '[Steward] ' .. msg) end
 

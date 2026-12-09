@@ -1,6 +1,6 @@
 _addon.name = 'Steward'
 _addon.author = 'Daviant'
-_addon.version = '1.2.2'
+_addon.version = '1.2.3'
 _addon.commands = { 'steward', 'stw' }
 
 --[[

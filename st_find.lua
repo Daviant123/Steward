@@ -18,24 +18,137 @@ local journal = require('st_journal')
 local slips_ok, slips = pcall(require, 'slips')
 -- (2026-11-13, for GearSwap Doctor: an augmented piece's augments are saved too, so its sets are judged with the gear as it really is)
 local ext_ok, extdata = pcall(require, 'extdata')
-local GEAR_BAGS = { inventory = true, wardrobe = true, wardrobe2 = true, wardrobe3 = true, wardrobe4 = true, wardrobe5 = true,
-                    wardrobe6 = true, wardrobe7 = true, wardrobe8 = true }
 
--- the augments of one item as a list of strings, or nil (not augmented, or it can't be read)
+-- Odyssey / Sortie gear (Nyame, Sakpata, Gleti, Mpaca, Agwu...): Windower's extdata library gives these no rank. Read from the item's raw
+-- data: ranked gear has 2 or 3 in byte 1 and 131 in byte 2; the path is byte 5 (0-3 = A-D), the rank bits 2-6 of byte 7.
+-- (2026-12-09: byte layout from xigear 1.1.0, github.com/RenewedKeys/xigear, BSD license, Copyright (c) 2026 xi-gear;
+-- partly based on invdump, Copyright (c) 2026 Masin-M, BSD license.)
+local PATHS = { [0] = 'A', [1] = 'B', [2] = 'C', [3] = 'D' }
+local function ranked_gear(raw)
+    if type(raw) ~= 'string' or #raw < 7 then return nil end
+    local kind = raw:byte(1)
+    if (kind ~= 2 and kind ~= 3) or raw:byte(2) ~= 131 then return nil end
+    return math.floor((raw:byte(7) % 128) / 4), PATHS[raw:byte(5) % 4]
+end
+
+local function hex(raw)
+    local t = {}
+    for i = 1, math.min(#raw, 24) do t[i] = ('%02X'):format(raw:byte(i)) end
+    return table.concat(t)
+end
+
+-- the augments of one item as a list of strings, or nil (not augmented, never upgraded, or it can't be read)
 local function augments_of(it)
-    if not ext_ok or type(extdata) ~= 'table' or type(extdata.decode) ~= 'function' or not it.extdata then return nil end
-    local ok, dec = pcall(extdata.decode, it)
-    if not ok or type(dec) ~= 'table' or type(dec.augments) ~= 'table' then return nil end
-    local out = {}
-    for _, a in ipairs(dec.augments) do
-        if type(a) == 'string' and a ~= '' and a ~= 'none' then out[#out + 1] = a end
+    if not it.extdata then return nil end
+    local dec
+    if ext_ok and type(extdata) == 'table' and type(extdata.decode) == 'function' then
+        local ok, d = pcall(extdata.decode, it)
+        if ok and type(d) == 'table' then dec = d end
+    end
+    local out, has_path = {}, false
+    for _, a in ipairs(dec and type(dec.augments) == 'table' and dec.augments or {}) do
+        if type(a) == 'string' and a ~= '' and a ~= 'none' then
+            out[#out + 1] = a
+            if a:lower():find('^path') then has_path = true end
+        end
     end
     -- (2026-11-22: an Odyssey / Unity piece's rank too - the game's text shows only "Path: B", so the Doctor had to guess the rank)
-    if type(dec.rank) == 'number' and dec.path then out[#out + 1] = 'Rank: ' .. dec.rank end
+    if dec and type(dec.rank) == 'number' and dec.path then
+        out[#out + 1] = 'Rank: ' .. dec.rank
+    else
+        local rank, path = ranked_gear(it.extdata)
+        if rank then
+            if path and not has_path then out[#out + 1] = 'Path: ' .. path end
+            out[#out + 1] = 'Rank: ' .. rank
+        elseif #out == 0 and type(it.extdata) == 'string' and it.extdata:find('[^%z]') then
+            -- weapon or armor with item data nothing here can read: its bytes, so GearSwap Doctor knows its rank is unknown (not 0)
+            local r = res.items[it.id]
+            if r and (r.category == 'Armor' or r.category == 'Weapon') then out[#out + 1] = 'Raw: ' .. hex(it.extdata) end
+        end
+    end
     return #out > 0 and out or nil
 end
 
-local find = { dirty = true, last_save = -1000, interval = 30 }
+-- (2026-12-09, for GearSwap Doctor: the numbers its math needs and couldn't know - job levels, job points spent, master levels, merits,
+-- race, Mastery Rank, and a Blue Mage's set spells. Reading only. Master levels and Mastery Rank come from the last job-info packet the game
+-- sent (0x01B, at login and on zoning): read, never sent. Anything not readable right now keeps what was saved before.)
+local pk_ok, packets = pcall(require, 'packets')
+local JOBS = { 'WAR', 'MNK', 'WHM', 'BLM', 'RDM', 'THF', 'PLD', 'DRK', 'BST', 'BRD', 'RNG', 'SAM', 'NIN', 'DRG', 'SMN', 'BLU', 'COR', 'PUP',
+               'DNC', 'SCH', 'GEO', 'RUN' }
+
+local function read_profile(p, old)
+    old = type(old) == 'table' and old or {}
+    local out = { levels = {}, jp = {}, merits = {} }
+    for _, job in ipairs(JOBS) do
+        local lv = p.jobs and p.jobs[job]
+        if type(lv) == 'number' and lv > 0 then out.levels[job] = lv end
+        local j = p.job_points and p.job_points[job:lower()]
+        if type(j) == 'table' and type(j.jp_spent) == 'number' then out.jp[job] = j.jp_spent end
+    end
+    for k, v in pairs(p.merits or {}) do
+        if type(k) == 'string' and type(v) == 'number' then out.merits[k] = v end
+    end
+    if not next(out.merits) then out.merits = old.merits or {} end
+    local me = windower.ffxi.get_mob_by_target and windower.ffxi.get_mob_by_target('me')
+    local race = me and me.race and res.races and res.races[me.race]
+    out.race = race and race.en and race.en:match('^(%a+)') or old.race
+    out.ml, out.mastery = old.ml, old.mastery
+    local raw = windower.packets and windower.packets.last_incoming and windower.packets.last_incoming(0x01B)
+    if pk_ok and type(raw) == 'string' and #raw > 0x6D then
+        local ok, pk = pcall(packets.parse, 'incoming', raw)
+        if ok and type(pk) == 'table' then
+            local ml = {}
+            for id = 1, 22 do
+                local j = res.jobs[id]
+                local v = j and pk[j.english .. ' Master Level']
+                if type(v) == 'number' then ml[j.ens or j.english_short] = v end
+            end
+            if next(ml) then out.ml = ml end
+            if type(pk['Mastery Rank']) == 'number' then out.mastery = pk['Mastery Rank'] end
+        end
+    end
+    out.blu = old.blu
+    if p.main_job == 'BLU' and windower.ffxi.get_mjob_data then
+        local d = windower.ffxi.get_mjob_data()
+        if type(d) == 'table' and type(d.spells) == 'table' then
+            local keys = {}
+            for k in pairs(d.spells) do if type(k) == 'number' then keys[#keys + 1] = k end end
+            table.sort(keys)
+            if #keys > 0 then                    -- (no slots at all: not loaded yet, never read as an empty set)
+                local set, seen = {}, {}
+                for _, k in ipairs(keys) do
+                    local id = d.spells[k]
+                    if type(id) == 'number' and id ~= 0 and id ~= 512 and not seen[id] then seen[id] = true; set[#set + 1] = id end
+                end
+                out.blu = set
+            end
+        end
+    end
+    return out
+end
+
+local function profile_lua(pr)
+    local function map(t, num_keys)
+        local keys = {}
+        for k in pairs(t or {}) do keys[#keys + 1] = k end
+        table.sort(keys, function(a, b) return tostring(a) < tostring(b) end)
+        local parts = {}
+        for _, k in ipairs(keys) do parts[#parts + 1] = ('[%q]=%d'):format(tostring(k), t[k]) end
+        return '{' .. table.concat(parts, ',') .. '}'
+    end
+    local out = { '  profile = {' }
+    out[#out + 1] = '    levels = ' .. map(pr.levels) .. ','
+    out[#out + 1] = '    jp = ' .. map(pr.jp) .. ','
+    out[#out + 1] = '    merits = ' .. map(pr.merits) .. ','
+    if pr.ml then out[#out + 1] = '    ml = ' .. map(pr.ml) .. ',' end
+    if pr.race then out[#out + 1] = ('    race = %q,'):format(pr.race) end
+    if pr.mastery then out[#out + 1] = ('    mastery = %d,'):format(pr.mastery) end
+    if pr.blu then out[#out + 1] = '    blu = {' .. table.concat(pr.blu, ',') .. '},' end
+    out[#out + 1] = '  },'
+    return table.concat(out, '\n')
+end
+
+local find = { dirty = true, last_save = -1000, interval = 30, ranked_gear = ranked_gear }
 local S, log, sorter
 
 local BAG_ORDER = { 'inventory', 'satchel', 'sack', 'case', 'safe', 'safe2', 'storage', 'locker',
@@ -86,6 +199,7 @@ local function serialize(t)
     if t.key_items and #t.key_items > 0 then
         out[#out + 1] = ('  key_items = {%s},'):format(table.concat(t.key_items, ','))
     end
+    if t.profile then out[#out + 1] = profile_lua(t.profile) end
     if t.augs and next(t.augs) then
         out[#out + 1] = '  augs = {'
         for _, b in ipairs(BAG_ORDER) do
@@ -131,7 +245,7 @@ function find.save(force)
             for _, it in pairs(bag.items) do
                 items[it.id] = (items[it.id] or 0) + (it.count or 1)
                 total = total + 1
-                local augs = GEAR_BAGS[b] and augments_of(it)
+                local augs = augments_of(it)        -- (2026-12-09: every bag, not just the ones you wear from: put-away gear counts too)
                 if augs then                 -- (each differently augmented copy once)
                     t.augs[b] = t.augs[b] or {}
                     local list = t.augs[b][it.id] or {}
@@ -162,6 +276,8 @@ function find.save(force)
         end
     end
     t.slips = t.slips or old.slips
+    local okp, pr = pcall(read_profile, p, old.profile)
+    t.profile = okp and pr or old.profile
     -- Zeni NM seals and salts (key items), for the Zeni planner on your other characters
     t.key_items = {}
     for _, id in ipairs(windower.ffxi.get_key_items and windower.ffxi.get_key_items() or {}) do
